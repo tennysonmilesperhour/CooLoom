@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CooLoom Recorder</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0d10;
+    --panel: #14171c;
+    --text: #e7eaee;
+    --muted: #8a94a6;
+    --accent: #4f8cff;
+    --danger: #ff4d4f;
+    --ok: #2ecc71;
+    --border: #222831;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  main {
+    width: 100%;
+    max-width: 720px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 28px;
+    box-shadow: 0 20px 60px rgba(0,0,0,0.35);
+  }
+  h1 { margin: 0 0 4px; font-size: 22px; }
+  p.lede { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
+  .options { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 16px; }
+  .options label { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  button {
+    font: inherit;
+    border: 0;
+    padding: 10px 18px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-weight: 600;
+    transition: transform .05s ease, opacity .15s ease;
+  }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: white; }
+  button.danger { background: var(--danger); color: white; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
+  #status {
+    margin-top: 16px;
+    font-size: 13px;
+    color: var(--muted);
+    min-height: 18px;
+  }
+  #status.recording { color: var(--danger); }
+  #status.ready { color: var(--ok); }
+  video {
+    margin-top: 20px;
+    width: 100%;
+    border-radius: 10px;
+    background: black;
+    display: none;
+  }
+  .dl {
+    display: inline-block;
+    margin-top: 14px;
+    padding: 10px 16px;
+    background: var(--ok);
+    color: white;
+    border-radius: 8px;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .hidden { display: none !important; }
+  .dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--danger);
+    margin-right: 6px;
+    animation: pulse 1s infinite;
+    vertical-align: middle;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  kbd {
+    background: #0b0d10;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 12px;
+  }
+  footer { margin-top: 22px; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>CooLoom Recorder</h1>
+  <p class="lede">Click start, pick a screen or window, and record. Your video stays local until you download it.</p>
+
+  <div class="options">
+    <label><input type="checkbox" id="mic" checked> Microphone</label>
+    <label><input type="checkbox" id="systemAudio"> System audio (if offered)</label>
+  </div>
+
+  <div class="actions">
+    <button id="start" class="primary">Start recording</button>
+    <button id="stop" class="danger" disabled>Stop</button>
+    <button id="reset" class="ghost hidden">Record another</button>
+  </div>
+
+  <div id="status"></div>
+
+  <video id="preview" controls playsinline></video>
+  <a id="download" class="dl hidden" download>Download recording</a>
+
+  <footer>Tip: press <kbd>Esc</kbd> on most browsers to end screen sharing, which also stops the recording.</footer>
+</main>
+
+<script>
+(() => {
+  const startBtn = document.getElementById('start');
+  const stopBtn = document.getElementById('stop');
+  const resetBtn = document.getElementById('reset');
+  const micCheckbox = document.getElementById('mic');
+  const sysCheckbox = document.getElementById('systemAudio');
+  const statusEl = document.getElementById('status');
+  const preview = document.getElementById('preview');
+  const download = document.getElementById('download');
+
+  let recorder = null;
+  let chunks = [];
+  let combinedStream = null;
+  let rawTracks = [];
+  let startedAt = 0;
+  let timerId = null;
+
+  const setStatus = (text, cls = '') => {
+    statusEl.className = cls;
+    statusEl.innerHTML = cls === 'recording' ? `<span class="dot"></span>${text}` : text;
+  };
+
+  const formatDuration = (ms) => {
+    const s = Math.floor(ms / 1000);
+    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  };
+
+  const pickMimeType = () => {
+    const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=h264,opus',
+      'video/webm',
+      'video/mp4',
+    ];
+    for (const t of candidates) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t;
+    }
+    return '';
+  };
+
+  const cleanup = () => {
+    rawTracks.forEach(t => { try { t.stop(); } catch (_) {} });
+    rawTracks = [];
+    combinedStream = null;
+    if (timerId) { clearInterval(timerId); timerId = null; }
+  };
+
+  const start = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      setStatus('Screen recording is not supported in this browser. Use Chrome, Edge, or Firefox.');
+      return;
+    }
+
+    chunks = [];
+    preview.style.display = 'none';
+    preview.removeAttribute('src');
+    download.classList.add('hidden');
+    resetBtn.classList.add('hidden');
+
+    let displayStream;
+    try {
+      displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 30 },
+        audio: sysCheckbox.checked,
+      });
+    } catch (err) {
+      if (err && err.name === 'NotAllowedError') {
+        setStatus('Screen sharing was cancelled.');
+      } else {
+        setStatus('Could not start screen capture: ' + (err && err.message ? err.message : err));
+      }
+      return;
+    }
+
+    const videoTracks = displayStream.getVideoTracks();
+    const sysAudioTracks = displayStream.getAudioTracks();
+    rawTracks.push(...videoTracks, ...sysAudioTracks);
+
+    let micStream = null;
+    if (micCheckbox.checked) {
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        rawTracks.push(...micStream.getAudioTracks());
+      } catch (err) {
+        setStatus('Microphone unavailable — continuing without it.');
+      }
+    }
+
+    let audioTracks = [];
+    if (sysAudioTracks.length || micStream) {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const dest = ctx.createMediaStreamDestination();
+      if (sysAudioTracks.length) {
+        ctx.createMediaStreamSource(new MediaStream(sysAudioTracks)).connect(dest);
+      }
+      if (micStream) {
+        ctx.createMediaStreamSource(micStream).connect(dest);
+      }
+      audioTracks = dest.stream.getAudioTracks();
+    }
+
+    combinedStream = new MediaStream([...videoTracks, ...audioTracks]);
+
+    const mimeType = pickMimeType();
+    try {
+      recorder = new MediaRecorder(combinedStream, mimeType ? { mimeType } : undefined);
+    } catch (err) {
+      setStatus('MediaRecorder failed to start: ' + (err && err.message ? err.message : err));
+      cleanup();
+      return;
+    }
+
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onerror = (e) => setStatus('Recorder error: ' + (e.error && e.error.name));
+    recorder.onstop = () => {
+      const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
+      const url = URL.createObjectURL(blob);
+      preview.src = url;
+      preview.style.display = 'block';
+      const ext = (recorder.mimeType || '').includes('mp4') ? 'mp4' : 'webm';
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
+      download.href = url;
+      download.download = `cooloom-${stamp}.${ext}`;
+      download.classList.remove('hidden');
+      resetBtn.classList.remove('hidden');
+      const sizeMb = (blob.size / (1024 * 1024)).toFixed(1);
+      setStatus(`Ready — ${formatDuration(Date.now() - startedAt)} · ${sizeMb} MB`, 'ready');
+      cleanup();
+    };
+
+    videoTracks[0].addEventListener('ended', () => {
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    });
+
+    recorder.start(1000);
+    startedAt = Date.now();
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    setStatus('Recording 00:00', 'recording');
+    timerId = setInterval(() => {
+      setStatus(`Recording ${formatDuration(Date.now() - startedAt)}`, 'recording');
+    }, 500);
+  };
+
+  const stop = () => {
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+  };
+
+  const reset = () => {
+    preview.pause();
+    preview.removeAttribute('src');
+    preview.style.display = 'none';
+    download.classList.add('hidden');
+    resetBtn.classList.add('hidden');
+    setStatus('');
+  };
+
+  startBtn.addEventListener('click', start);
+  stopBtn.addEventListener('click', stop);
+  resetBtn.addEventListener('click', reset);
+})();
+</script>
+</body>
+</html>
